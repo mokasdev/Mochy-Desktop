@@ -496,7 +496,7 @@ impl Backend {
                                     };
                                     if let Some(ref mut found) = best {
                                         let hangul = crate::shell::romanize::HANGUL.load(std::sync::atomic::Ordering::Relaxed);
-                                        crate::shell::romanize::populate_romanisation(found, hangul).await;
+                                        crate::shell::romanize::populate_romanisation(found, hangul, crate::i18n::korean()).await;
                                     }
                                     Some(Reply::Lyrics { song_id, lyrics: best, picked })
                                 }

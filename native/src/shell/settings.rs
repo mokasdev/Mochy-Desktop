@@ -1132,6 +1132,12 @@ fn language_row<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a> 
         let me = id_at("bh-lang", idx);
         if ui.clicked(me) && value != current {
             set_pref(&mut shell.settings, &["behavior", "language"], json!(value));
+            crate::i18n::set_choice(value);
+            // korean lyrics drop their romanised line in korean, so the song playing now loads its lyrics again
+            if let (Some(song), super::LyricsState::Found(_)) = (shell.current.clone(), &shell.lyrics) {
+                let pick = shell.lyrics_source.map_or(crate::backend::LyricsPick::Usual, crate::backend::LyricsPick::Provider);
+                shell.backend.lyrics(song, pick);
+            }
             *dirty = true;
         }
         pills = pills.child(action_pill(ui, me, label, false, value == current));

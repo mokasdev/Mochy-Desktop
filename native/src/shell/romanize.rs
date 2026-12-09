@@ -77,7 +77,8 @@ pub static HANGUL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 
 // every line's reading offline the way the phone gives them (LyricsReadings.kt), japanese and chinese as ruby under each word and other scripts as a line underneath
 // hangul: japanese and chinese readings written in hangul (how they sound) instead of romaji and pinyin
-pub async fn populate_romanisation(lyrics: &mut Lyrics, hangul: bool) {
+// korean_app: the app speaks korean, so korean lyrics get no romanised line
+pub async fn populate_romanisation(lyrics: &mut Lyrics, hangul: bool, korean_app: bool) {
     let texts: Vec<String> = lyrics.lines.iter().map(|l| l.text.clone()).collect();
     let script = detect_script(&texts);
     match script {
@@ -97,6 +98,12 @@ pub async fn populate_romanisation(lyrics: &mut Lyrics, hangul: bool) {
                 }
                 line.sub_line = Some(reading_line(&line.text, &ruby));
                 line.ruby = ruby;
+            }
+        }
+        // someone using the app in korean reads hangul already, a romanised line under it is only clutter
+        Script::Korean if korean_app => {
+            for line in lyrics.lines.iter_mut() {
+                line.sub_line = None;
             }
         }
         _ => {
@@ -482,6 +489,25 @@ fn romanize_cyrillic(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn korean_lyrics_skip_romanisation_in_a_korean_app() {
+        use mochy_core::lyrics::models::{LyricLine, LyricsProvider, LyricsSync};
+        let lyrics = || {
+            let lines = ["사랑해 너를", "보고 싶어 오늘도", "너만 생각해"]
+                .iter()
+                .enumerate()
+                .map(|(i, t)| LyricLine::new(i, i as f64, t.to_string(), Vec::new(), None, None, None, None))
+                .collect();
+            Lyrics::new(lines, LyricsSync::Line, LyricsProvider::BetterLyrics)
+        };
+        let mut ko = lyrics();
+        pollster::block_on(populate_romanisation(&mut ko, true, true));
+        assert!(ko.lines.iter().all(|l| l.sub_line.is_none()));
+        let mut en = lyrics();
+        pollster::block_on(populate_romanisation(&mut en, true, false));
+        assert_eq!(en.lines[0].sub_line.as_deref(), Some("saranghae neoreul"));
+    }
 
     #[test]
     fn lone_n_joins_the_syllable_before() {
