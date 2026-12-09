@@ -72,18 +72,28 @@ pub fn romanize_offline(text: &str, script: Script) -> Option<String> {
     }
 }
 
+// japanese and chinese readings in hangul, set by the shell from its settings so a lyrics load never reads a setting that hasn't reached the disk yet
+pub static HANGUL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 // every line's reading offline the way the phone gives them (LyricsReadings.kt), japanese and chinese as ruby under each word and other scripts as a line underneath
-pub async fn populate_romanisation(lyrics: &mut Lyrics) {
+// hangul: japanese and chinese readings written in hangul (how they sound) instead of romaji and pinyin
+pub async fn populate_romanisation(lyrics: &mut Lyrics, hangul: bool) {
     let texts: Vec<String> = lyrics.lines.iter().map(|l| l.text.clone()).collect();
     let script = detect_script(&texts);
     match script {
         Script::Latin => {}
         Script::Japanese | Script::Chinese => {
             // the dictionary is big and the lookups are cpu work, so they stay off the async workers
-            let rubies = tokio::task::spawn_blocking(move || texts.iter().map(|t| ruby_for(t, script)).collect::<Vec<_>>()).await.unwrap_or_default();
-            for (line, ruby) in lyrics.lines.iter_mut().zip(rubies) {
+            let rubies = tokio::task::spawn_blocking(move || texts.iter().map(|t| ruby_with(t, script, hangul)).collect::<Vec<_>>()).await.unwrap_or_default();
+            for (line, mut ruby) in lyrics.lines.iter_mut().zip(rubies) {
                 if ruby.is_empty() {
                     continue;
+                }
+                if hangul {
+                    ruby = fold_codas(ruby);
+                    for token in ruby.iter_mut() {
+                        token.text = if script == Script::Japanese { super::hangul::from_romaji(&token.text) } else { super::hangul::from_pinyin(&token.text) };
+                    }
                 }
                 line.sub_line = Some(reading_line(&line.text, &ruby));
                 line.ruby = ruby;
@@ -98,10 +108,31 @@ pub async fn populate_romanisation(lyrics: &mut Lyrics) {
     }
 }
 
+// the dictionary splits たんだ into た|ん|だ, so a reading with no vowel (ん as n, a small っ) joins the word right before it and becomes its final consonant instead of a lone 응
+fn fold_codas(ruby: Vec<Ruby>) -> Vec<Ruby> {
+    let mut out: Vec<Ruby> = Vec::with_capacity(ruby.len());
+    for token in ruby {
+        let vowelless = !token.text.chars().any(|c| matches!(c, 'a' | 'i' | 'u' | 'e' | 'o'));
+        match out.last_mut() {
+            Some(prev) if vowelless && prev.end == token.start => {
+                prev.text.push_str(&token.text);
+                prev.end = token.end;
+            }
+            _ => out.push(token),
+        }
+    }
+    out
+}
+
 // one line's readings, japanese words from the ipadic dictionary and chinese characters as pinyin
 pub fn ruby_for(text: &str, script: Script) -> Vec<Ruby> {
+    ruby_with(text, script, false)
+}
+
+// spoken: japanese as it's said rather than spelled (the particle は as wa, long vowels as a dash), for the hangul readings
+pub fn ruby_with(text: &str, script: Script, spoken: bool) -> Vec<Ruby> {
     match script {
-        Script::Japanese => japanese_ruby(text),
+        Script::Japanese => japanese_ruby(text, spoken),
         Script::Chinese => {
             use pinyin::ToPinyin;
             text.char_indices()
@@ -228,7 +259,7 @@ fn readable(text: &str) -> (String, Vec<(usize, usize, usize)>) {
     (clean, origin)
 }
 
-fn japanese_ruby(text: &str) -> Vec<Ruby> {
+fn japanese_ruby(text: &str, spoken: bool) -> Vec<Ruby> {
     let Some(seg) = segmenter() else { return Vec::new() };
     let (clean, origin) = readable(text);
     // the original bytes a stretch of the clean text came from
@@ -243,8 +274,9 @@ fn japanese_ruby(text: &str) -> Vec<Ruby> {
         .iter_mut()
         .map(|t| {
             let surface = t.surface.to_string();
-            let reading = t.get_detail(7).map(str::to_string);
-            reading_of(&seg, &surface, reading.as_deref())
+            let said = if spoken { t.get_detail(8).filter(|p| !p.is_empty() && *p != "*").map(str::to_string) } else { None };
+            let reading = said.or_else(|| t.get_detail(7).map(str::to_string));
+            reading_of(&seg, &surface, reading.as_deref()).map(|r| if spoken { r.replace('ー', "-") } else { r })
         })
         .collect();
     tokens
@@ -450,6 +482,15 @@ fn romanize_cyrillic(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lone_n_joins_the_syllable_before() {
+        let r = |start, end, text: &str| Ruby { start, end, text: text.into() };
+        let folded = fold_codas(vec![r(0, 3, "ta"), r(3, 6, "n"), r(6, 9, "da")]);
+        let read: Vec<String> = folded.iter().map(|t| super::super::hangul::from_romaji(&t.text)).collect();
+        assert_eq!(read, ["탄", "다"]);
+        assert_eq!((folded[0].start, folded[0].end), (0, 6));
+    }
 
     #[test]
     fn romanizes_hangul_and_kana_cleanly() {
